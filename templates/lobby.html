@@ -11,6 +11,7 @@
 
 <body>
     <div class="tela">
+        {% include '_marca.html' %}
 
         <div class="card">
 
@@ -34,7 +35,7 @@
 
                 <form action="{{ url_for('logout') }}" method="POST">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                    <button type="submit" class="botao confirmar-logout">Sair da conta</button>
+                    <button type="submit" class="botao">Sair</button>
                 </form>
 
             </div>
@@ -42,7 +43,6 @@
         </div>
 
     </div>
-    <script src="{{ url_for('static', filename='js/global.js') }}"></script>
 </body>
 
 </html>

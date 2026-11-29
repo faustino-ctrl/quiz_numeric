@@ -1,102 +1,117 @@
 import os
 import random
-import uuid
-import secrets
-import hmac
 import re
+import secrets
 from functools import wraps
-from urllib.parse import urlencode
+from threading import Lock
+from time import monotonic
 
-from authlib.integrations.flask_client import OAuth
 from dotenv import load_dotenv
-
-import mysql.connector
-from flask import Flask, render_template, request, redirect, url_for, session, abort
+from mysql.connector import Error as ErroBanco
+from flask import Flask, abort, redirect, render_template, request, session, url_for
 from flask_socketio import SocketIO, emit, join_room, leave_room
 
-from db import buscar_perguntas
-
+from db import NIVEIS, TEMAS, buscar_perguntas
 
 load_dotenv()
 
-# Configure estas variáveis no arquivo .env (nunca as publique no GitHub).
-AUTH0_DOMAIN = os.environ.get("AUTH0_DOMAIN", "").strip().removeprefix("https://").rstrip("/")
-AUTH0_CLIENT_ID = os.environ.get("AUTH0_CLIENT_ID", "").strip()
-AUTH0_CLIENT_SECRET = os.environ.get("AUTH0_CLIENT_SECRET", "").strip()
-APP_BASE_URL = os.environ.get("APP_BASE_URL", "http://localhost:5000").rstrip("/")
-SECRET_KEY = os.environ.get("SECRET_KEY", "")
-
-if not all((AUTH0_DOMAIN, AUTH0_CLIENT_ID, AUTH0_CLIENT_SECRET, SECRET_KEY)):
-    raise RuntimeError("Configure AUTH0_DOMAIN, AUTH0_CLIENT_ID, AUTH0_CLIENT_SECRET e SECRET_KEY no .env")
+APP_BASE_URL = os.environ.get("APP_BASE_URL", "").strip()
+SECRET_KEY = os.environ.get("SECRET_KEY")
+if APP_BASE_URL.startswith("https://") and not SECRET_KEY:
+    raise RuntimeError("Configure SECRET_KEY para manter as sessões na hospedagem.")
 
 app = Flask(__name__)
-
 app.config.update(
-    SECRET_KEY=SECRET_KEY,
+    SECRET_KEY=SECRET_KEY or secrets.token_hex(32),
     SESSION_COOKIE_NAME="quiz_numerico_session",
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=APP_BASE_URL.startswith("https://"),
-    SESSION_COOKIE_DOMAIN=None,
-    SESSION_COOKIE_PATH="/",
 )
 
-oauth = OAuth(app)
-oauth.register(
-    "auth0",
-    client_id=AUTH0_CLIENT_ID,
-    client_secret=AUTH0_CLIENT_SECRET,
-    server_metadata_url=f"https://{AUTH0_DOMAIN}/.well-known/openid-configuration",
-    client_kwargs={"scope": "openid profile email"},
+# No Gunicorn, conserva a seleção de worker da versão hospedada.
+modo_socket = os.environ.get("SOCKETIO_ASYNC_MODE") or ("threading" if __name__ == "__main__" else None)
+socketio = SocketIO(app, async_mode=modo_socket)
+
+#expressão regular para as regras de apelido
+APELIDO_MINIMO = 5
+APELIDO_MAXIMO = 12
+PADRAO_APELIDO = rf"[A-Za-z][A-Za-z0-9_]{{{APELIDO_MINIMO - 1},{APELIDO_MAXIMO - 1}}}"
+REGRA_APELIDO = (
+    f"Use {APELIDO_MINIMO} a {APELIDO_MAXIMO} caracteres. Comece com uma letra. "
+    "Use apenas letras sem acento, números e sublinhado (_). Não use espaços."
 )
 
-# Para Gunicorn + Socket.IO no Google Cloud, use:
-# gunicorn --worker-class eventlet -w 1 app:app
-# (Ou defina SOCKETIO_ASYNC_MODE=threading localmente se desejar forçar threading)
-socketio = SocketIO(app, async_mode=os.environ.get("SOCKETIO_ASYNC_MODE") or None)
-
-
+# Prepara o token de segurança dos formulários e passa as regras do apelido ao HTML.
 @app.context_processor
 def injetar_csrf():
     if "csrf_token" not in session:
         session["csrf_token"] = secrets.token_urlsafe(32)
-    return {"csrf_token": session["csrf_token"]}
+    return {
+        "csrf_token": session["csrf_token"],
+        "apelido_minimo": APELIDO_MINIMO,
+        "apelido_maximo": APELIDO_MAXIMO,
+        "padrao_apelido": PADRAO_APELIDO,
+        "regra_apelido": REGRA_APELIDO,
+    }
 
+#verifica se o apelido inteiro segue as regras de tamanho e formato.
+def apelido_valido(apelido):
+    return re.fullmatch(PADRAO_APELIDO, apelido) is not None
 
+# Confere se o token enviado pelo formulário corresponde ao da sessão.
 def validar_csrf():
     recebido = request.form.get("csrf_token", "")
     esperado = session.get("csrf_token", "")
-    if not esperado or not hmac.compare_digest(recebido, esperado):
-        abort(400, description="Token CSRF inválido. Atualize a página e tente novamente.")
+    if not esperado or not secrets.compare_digest(recebido.encode(), esperado.encode()):
+        abort(400, description="A página perdeu a sessão. Volte ao início e tente novamente.")
 
-
-def exigir_login(func):
+#só deixa o jogador acessar certas páginas se ele já tiver uma sessão de convidado
+def exigir_jogador(func):
     @wraps(func)
     def protegido(*args, **kwargs):
-        if not session.get("auth0_sub"):
-            return redirect(url_for("login"))
-        if not session.get("usuario_id") or not session.get("username"):
-            return redirect(url_for("configurar_usuario"))
+        if "convidado_id" not in session:
+            return redirect(url_for("index"))
         return func(*args, **kwargs)
     return protegido
 
-
+#verifica se a vaga indicada pelo token pertence ao convidado da sessão atual.
 def jogador_autorizado(codigo, token):
-    if codigo not in salas or not token or not session.get("auth0_sub"):
-        return False
-    dados = salas[codigo]["jogadores"].get(token)
-    return bool(dados and dados.get("auth0_sub") == session["auth0_sub"])
+    sala = salas.get(codigo)
+    jogador = sala["jogadores"].get(token) if sala else None
+    return bool(jogador and jogador["identidade"] == session.get("convidado_id"))
 
-salas = {}
-player_sid_map = {}
 
+salas = {} #guarda as salas pelo código
+jogadores_por_socket = {} #liga cada conexão à sala e à vaga do jogador
+reconexoes_pendentes = {} #registra desconexões no prazo de reconexão
+# Usa uma trava compatível com o modelo de concorrência do worker.
+if socketio.async_mode == "eventlet":
+    from eventlet.semaphore import Semaphore
+
+    trava_salas = Semaphore()
+elif socketio.async_mode.startswith("gevent"):
+    from gevent.lock import Semaphore
+
+    trava_salas = Semaphore()
+else:
+    trava_salas = Lock()
+
+#informações de partida
 TOTAL_RODADAS = 7
 TEMPO_POR_TURNO = 15
+TEMPO_RECONEXAO = 10
+TENTATIVAS_POR_PERGUNTA = 2
 
+#decorador para aplicar a trava a várias funções sem repetir o mesmo trecho de código
+def sincronizar_salas(func):
+    @wraps(func)
+    def executar(*args, **kwargs):
+        with trava_salas:
+            return func(*args, **kwargs)
+    return executar
 
-# =========================
-# FUNÇÕES AUXILIARES
-# =========================
+#sorteia um código de cinco dígitos até encontrar um que esteja disponível
 def gerar_codigo_sala():
     while True:
         codigo = str(random.randint(10000, 99999))
@@ -104,41 +119,35 @@ def gerar_codigo_sala():
             return codigo
 
 
-def gerar_token_jogador():
-    return str(uuid.uuid4())
-
-
-def conectar_banco():
-    return mysql.connector.connect(
-        host=os.environ.get("DB_HOST", "localhost"),
-        user=os.environ.get("DB_USER", "root"),
-        password=os.environ.get("DB_PASSWORD", ""),
-        database=os.environ.get("DB_NAME", "quiz_guias")
-    )
+# Estado da sala e da partida
+def reiniciar_espera(sala):
+    sala["em_jogo"] = False
+    sala["rodada_atual"] = 0
+    sala["fase"] = "espera"
+    sala["pergunta_atual"] = None
+    sala["historico_respostas"] = []
+    sala["ultimas_respostas"] = {}
+    sala["ordem_turnos"] = []
+    sala["indice_turno"] = 0
+    sala["mostrar_ranking_final"] = False
+    sala["aviso_rodada"] = ""
+    sala["resposta_revelada"] = None
+    sala["fila_perguntas"] = []
+    sala["turno_id"] = None
+    sala["abertura_id"] = None
+    for jogador in sala["jogadores"].values():
+        jogador["pontos"] = 0
 
 
 def montar_ranking(codigo):
-    sala = salas[codigo]
-    ranking = []
-
-    for token, dados in sala["jogadores"].items():
-        ranking.append({
-            "nome": dados["nome"],
-            "pontos": dados["pontos"]
-        })
-
-    ranking.sort(key=lambda item: item["pontos"], reverse=True)
-    return ranking
+    jogadores = salas[codigo]["jogadores"].values()
+    return sorted(jogadores, key=lambda jogador: jogador["pontos"], reverse=True)
 
 
 def obter_turno_token(sala):
-    if not sala["em_jogo"] or not sala["ordem_turnos"]:
-        return ""
-
-    if sala["indice_turno"] >= len(sala["ordem_turnos"]):
-        sala["indice_turno"] = 0
-
-    return sala["ordem_turnos"][sala["indice_turno"]]
+    if sala["em_jogo"] and sala["resposta_revelada"] is None:
+        return sala["ordem_turnos"][sala["indice_turno"]]
+    return ""
 
 
 def serializar_sala(codigo):
@@ -147,17 +156,13 @@ def serializar_sala(codigo):
     turno_nome = sala["jogadores"][turno_token]["nome"] if turno_token in sala["jogadores"] else ""
 
     return {
-        "codigo": codigo,
         "criador_token": sala["criador_token"],
         "criador_nome": sala["jogadores"][sala["criador_token"]]["nome"],
-        "tema": sala["tema"],
-        "dificuldade": sala["dificuldade"],
         "jogadores": [
             {
                 "token": token,
                 "nome": dados["nome"],
-                "pontos": dados["pontos"],
-                "ordem_chegada": dados["ordem_chegada"]
+                "pontos": dados["pontos"]
             }
             for token, dados in sala["jogadores"].items()
         ],
@@ -167,180 +172,76 @@ def serializar_sala(codigo):
         "total_rodadas": TOTAL_RODADAS,
         "fase": sala["fase"],
         "tempo_por_turno": TEMPO_POR_TURNO,
+        "turno_id": sala.get("turno_id") if turno_token else None,
+        "tempo_restante_ms": max(0, round((sala.get("prazo_turno", 0) - monotonic()) * 1000)) if turno_token else 0,
+        "tentativa_atual": sala.get("tentativa_atual", 1),
+        "tentativas_por_pergunta": TENTATIVAS_POR_PERGUNTA,
         "pergunta_atual": sala["pergunta_atual"]["pergunta"] if sala["pergunta_atual"] else "",
         "historico_respostas": sala["historico_respostas"] if sala["em_jogo"] else [],
         "turno_token": turno_token,
         "turno_nome": turno_nome,
         "aviso_rodada": sala.get("aviso_rodada", ""),
-        "resposta_revelada": sala.get("resposta_revelada"),
-        "ranking": montar_ranking(codigo) if sala["mostrar_ranking_final"] else [],
+        "ranking": [{"nome": jogador["nome"], "pontos": jogador["pontos"]}
+                    for jogador in montar_ranking(codigo)] if sala["mostrar_ranking_final"] else [],
         "mostrar_ranking_final": sala["mostrar_ranking_final"]
     }
 
 
 def emitir_estado_sala(codigo):
-    if codigo not in salas:
-        return
-
-    emit("estado_sala", serializar_sala(codigo), room=codigo)
+    socketio.emit("estado_sala", serializar_sala(codigo), to=codigo)
 
 
-def escolher_pergunta(codigo):
+def iniciar_cronometro(codigo):
     sala = salas[codigo]
-    ids_usados = set(sala["perguntas_usadas"])
-
-    disponiveis = [
-        pergunta for pergunta in sala["banco_perguntas"]
-        if pergunta["id"] not in ids_usados
-    ]
-
-    if not disponiveis:
-        return None
-
-    pergunta = random.choice(disponiveis)
-    sala["perguntas_usadas"].append(pergunta["id"])
-    return pergunta
+    turno_id = secrets.token_urlsafe(12)
+    sala["turno_id"] = turno_id
+    sala["prazo_turno"] = monotonic() + TEMPO_POR_TURNO
+    socketio.start_background_task(aguardar_prazo_turno, codigo, turno_id)
 
 
-def ordenar_tokens_por_chegada(sala):
-    tokens = list(sala["jogadores"].keys())
-    tokens.sort(key=lambda token: sala["jogadores"][token]["ordem_chegada"])
-    return tokens
-
-
-def rotacionar_lista(lista, posicao):
-    if not lista:
-        return []
-    posicao = posicao % len(lista)
-    return lista[posicao:] + lista[:posicao]
-
-
-def preparar_ordem_turnos(codigo):
-    """
-    Ordem refinada:
-    - Rodada 1: ordem de chegada.
-    - Rodadas seguintes: rotação regular pela ordem de chegada.
-    - Se a nova rodada começaria com o mesmo jogador que acabou de responder,
-      a lista é rotacionada mais uma vez para evitar duas respostas seguidas.
-    """
-    sala = salas[codigo]
-    tokens = ordenar_tokens_por_chegada(sala)
-
-    if len(tokens) <= 1:
-        sala["ordem_turnos"] = tokens
-        sala["indice_turno"] = 0
-        return
-
-    if sala["rodada_atual"] == 1 and sala["fase"] == "normal":
-        nova_ordem = tokens
-    else:
-        deslocamento = (sala["rodada_atual"] - 1) % len(tokens)
-        nova_ordem = rotacionar_lista(tokens, deslocamento)
-
-    ultimo = sala.get("ultimo_respondente_token", "")
-    if ultimo and len(nova_ordem) > 1 and nova_ordem[0] == ultimo:
-        nova_ordem = rotacionar_lista(nova_ordem, 1)
-
-    sala["ordem_turnos"] = nova_ordem
-    sala["indice_turno"] = 0
+def aguardar_prazo_turno(codigo, turno_id):
+    socketio.sleep(TEMPO_POR_TURNO)
+    with trava_salas:
+        sala = salas.get(codigo)
+        if sala and sala.get("turno_id") == turno_id and obter_turno_token(sala):
+            tempo_esgotado(codigo)
 
 
 def iniciar_rodada(codigo):
     sala = salas[codigo]
 
-    pergunta = escolher_pergunta(codigo)
-    if pergunta is None:
-        sala["mensagens"].append("Não há perguntas suficientes no banco de dados.")
-        sala["em_jogo"] = False
-        sala["mostrar_ranking_final"] = True
-        emitir_estado_sala(codigo)
-        return
-
-    sala["pergunta_atual"] = pergunta
+    sala["pergunta_atual"] = sala["fila_perguntas"].pop()
+    sala["tentativa_atual"] = 1
     sala["historico_respostas"] = []
     sala["ultimas_respostas"] = {}
     sala["aviso_rodada"] = ""
     sala["resposta_revelada"] = None
-    preparar_ordem_turnos(codigo)
+    sala["ordem_turnos"] = list(sala["jogadores"])
+    random.shuffle(sala["ordem_turnos"])
+    sala["indice_turno"] = 0
+    iniciar_cronometro(codigo)
 
-    sala["mensagens"].append(f"Rodada {sala['rodada_atual']} iniciada.")
     emitir_estado_sala(codigo)
 
 
 def frase_por_proximidade(resposta, correta):
     diferenca = abs(correta - resposta)
-    base = max(abs(correta), 1)
-    proporcao = diferenca / base
-    direcao = "alto" if resposta > correta else "baixo"
-
-    muito_quente = [
-        "Está mais quente que vulcão!",
-        "Quase queimou a resposta!",
-        "Está fervendo de tão perto!",
-        "Passou raspando!",
-        "Você está praticamente em cima da resposta!"
-    ]
-    quente = [
-        "Está quente!",
-        "Boa tentativa, está chegando!",
-        "O caminho está certo!",
-        "Está perto, ajusta só um pouco!",
-        "Essa foi boa!"
-    ]
-    morno = [
-        "Está morno.",
-        "Não está longe, mas ainda precisa ajustar.",
-        "Dá para melhorar esse chute.",
-        "Você está no meio do caminho.",
-        "Ainda tem jogo!"
-    ]
-    frio = [
-        "Está frio!",
-        "A resposta está longe daí.",
-        "Chute arriscado!",
-        "Você se afastou bastante.",
-        "Pensa melhor no próximo número."
-    ]
-    congelando = [
-        "Está congelando!",
-        "Você está perdido?",
-        "Essa passou longe!",
-        "O mapa da resposta ficou para trás.",
-        "Esse número viajou demais!"
-    ]
-
+    proporcao = diferenca / max(abs(correta), 1)
     if diferenca == 0:
         return "Acertou em cheio!"
-
     if proporcao <= 0.05 or diferenca <= 2:
-        return random.choice(muito_quente)
-
+        return "Está mais quente que vulcão!"
     if proporcao <= 0.15 or diferenca <= 5:
-        return random.choice(quente)
-
+        return "Está quente!"
     if proporcao <= 0.35 or diferenca <= 15:
-        if direcao == "alto":
-            return random.choice(morno + ["Chutou um pouco alto."])
-        return random.choice(morno + ["Chutou um pouco baixo."])
-
+        return "Está morno."
+    direcao = "alto" if resposta > correta else "baixo"
     if proporcao <= 0.75:
-        if direcao == "alto":
-            return random.choice(frio + ["Chutou muito alto!"])
-        return random.choice(frio + ["Chutou muito baixo!"])
-
-    if direcao == "alto":
-        return random.choice(congelando + ["Chutou alto demais!"])
-    return random.choice(congelando + ["Chutou baixo demais!"])
+        return f"Está frio! Chutou muito {direcao}."
+    return f"Está congelando! Chutou {direcao} demais."
 
 
 def calcular_pontos(resposta_jogador, resposta_correta):
-    """
-    Pontuação refinada:
-    - Só é aplicada quando alguém acerta a rodada.
-    - Quem acerta recebe 100.
-    - Os demais recebem pontos pela proximidade da última resposta enviada.
-    - Quem não respondeu na rodada recebe 0.
-    """
     diferenca = abs(resposta_correta - resposta_jogador)
     base = max(abs(resposta_correta), 1)
     proporcao = diferenca / base
@@ -363,20 +264,64 @@ def calcular_pontos(resposta_jogador, resposta_correta):
 def avancar_turno(codigo):
     sala = salas[codigo]
 
-    if not sala["ordem_turnos"]:
-        return
-
     sala["indice_turno"] += 1
+    continuar_turnos(codigo, novo_turno=True)
 
+
+def continuar_turnos(codigo, novo_turno=False):
+    sala = salas[codigo]
     if sala["indice_turno"] >= len(sala["ordem_turnos"]):
+        if sala["tentativa_atual"] >= TENTATIVAS_POR_PERGUNTA:
+            encerrar_rodada(codigo)
+            return
+        sala["tentativa_atual"] += 1
         sala["indice_turno"] = 0
-        sala["mensagens"].append("Todos tentaram. A mesma pergunta continua até alguém acertar.")
+        novo_turno = True
+    if novo_turno:
+        iniciar_cronometro(codigo)
+    emitir_estado_sala(codigo)
 
-    turno_token = obter_turno_token(sala)
-    ultimo = sala.get("ultimo_respondente_token", "")
 
-    if len(sala["ordem_turnos"]) > 1 and turno_token == ultimo:
-        sala["indice_turno"] = (sala["indice_turno"] + 1) % len(sala["ordem_turnos"])
+def encerrar_rodada(codigo, acertou=None):
+    sala = salas[codigo]
+    pergunta = sala["pergunta_atual"]
+    correta = pergunta["resposta_correta"]
+    sala["resposta_revelada"] = correta
+    sala["aviso_rodada"] = (
+        f"{acertou} acertou a resposta! {correta}"
+        if acertou else f"Fim das tentativas. A resposta era {correta}."
+    )
+    historico = []
+    por_tempo = {
+        tentativa["nome"] for tentativa in sala["historico_respostas"]
+        if tentativa.get("tempo_esgotado")
+    }
+    for token, jogador in sala["jogadores"].items():
+        resposta = sala["ultimas_respostas"].get(token)
+        pontos = calcular_pontos(resposta, correta) if resposta is not None else 0
+        jogador["pontos"] += pontos
+        if resposta is None:
+            frase = "Tempo esgotado." if jogador["nome"] in por_tempo else "Não respondeu nesta rodada."
+        else:
+            frase = frase_por_proximidade(resposta, correta)
+        historico.append({
+            "nome": jogador["nome"],
+            "resposta": resposta,
+            "pontos_recebidos": pontos,
+            "frase": frase,
+            "acertou": resposta == correta,
+        })
+    sala["historico_respostas"] = historico
+    emitir_estado_sala(codigo)
+    socketio.start_background_task(concluir_revelacao, codigo, sala["turno_id"])
+
+
+def concluir_revelacao(codigo, turno_id):
+    socketio.sleep(3)
+    with trava_salas:
+        sala = salas.get(codigo)
+        if sala and sala["em_jogo"] and sala["turno_id"] == turno_id:
+            finalizar_ou_continuar(codigo)
 
 
 def verificar_empate_no_topo(codigo):
@@ -386,318 +331,139 @@ def verificar_empate_no_topo(codigo):
     return ranking[0]["pontos"] == ranking[1]["pontos"]
 
 
-def finalizar_ou_continuar(codigo):
+def mostrar_resultado_final(codigo):
     sala = salas[codigo]
-
-    if sala["fase"] == "normal":
-        if sala["rodada_atual"] < TOTAL_RODADAS:
-            sala["rodada_atual"] += 1
-            iniciar_rodada(codigo)
-            return
-
-        if verificar_empate_no_topo(codigo):
-            sala["fase"] = "desempate"
-            sala["rodadas_desempate_no_bloco"] = 0
-            sala["rodada_atual"] += 1
-            sala["mensagens"].append("Empate no topo. Começando desempate com 2 rodadas extras.")
-            iniciar_rodada(codigo)
-            return
-
-        sala["em_jogo"] = False
-        sala["mostrar_ranking_final"] = True
-        sala["mensagens"].append("Partida encerrada sem empate.")
-        emitir_estado_sala(codigo)
-        return
-
-    sala["rodadas_desempate_no_bloco"] += 1
-
-    if sala["rodadas_desempate_no_bloco"] < 2:
-        sala["rodada_atual"] += 1
-        iniciar_rodada(codigo)
-        return
-
-    if verificar_empate_no_topo(codigo):
-        sala["rodadas_desempate_no_bloco"] = 0
-        sala["rodada_atual"] += 1
-        sala["mensagens"].append("Ainda houve empate. Abrindo mais 2 rodadas de prorrogação.")
-        iniciar_rodada(codigo)
-        return
-
-    sala["em_jogo"] = False
-    sala["mostrar_ranking_final"] = True
-    sala["mensagens"].append("Desempate encerrado. Partida finalizada.")
+    sala.update(em_jogo=False, mostrar_ranking_final=True, aviso_rodada="")
     emitir_estado_sala(codigo)
 
 
-def buscar_perfil_por_sub(auth0_sub):
-    conexao = conectar_banco()
-    cursor = conexao.cursor(dictionary=True)
-    try:
-        cursor.execute("SELECT id, username FROM perfis_auth0 WHERE auth0_sub = %s", (auth0_sub,))
-        return cursor.fetchone()
-    finally:
-        cursor.close()
-        conexao.close()
+def finalizar_ou_continuar(codigo):
+    sala = salas[codigo]
+    rodada = sala["rodada_atual"]
+    fim_do_bloco = rodada >= TOTAL_RODADAS and (rodada - TOTAL_RODADAS) % 2 == 0
+    if not sala["fila_perguntas"] or (fim_do_bloco and not verificar_empate_no_topo(codigo)):
+        mostrar_resultado_final(codigo)
+        return
 
+    sala["rodada_atual"] += 1
+    if rodada >= TOTAL_RODADAS:
+        sala["fase"] = "desempate"
+    iniciar_rodada(codigo)
 
-def buscar_email_usuario_legado(username):
-    """Reserva nomes de usuários antigos; apenas o dono do e-mail verificado pode reutilizá-los."""
-    conexao = conectar_banco()
-    cursor = conexao.cursor(dictionary=True)
-    try:
-        cursor.execute("SELECT email FROM usuarios WHERE BINARY username = %s", (username,))
-        usuario = cursor.fetchone()
-        return usuario["email"] if usuario else None
-    finally:
-        cursor.close()
-        conexao.close()
-
-
-def criar_perfil(auth0_sub, username, email):
-    conexao = conectar_banco()
-    cursor = conexao.cursor()
-    try:
-        cursor.execute(
-            "INSERT INTO perfis_auth0 (auth0_sub, username, email) VALUES (%s, %s, %s)",
-            (auth0_sub, username, email),
-        )
-        conexao.commit()
-    finally:
-        cursor.close()
-        conexao.close()
-
-
-# =========================
-# AUTENTICAÇÃO VIA AUTH0
-# =========================
+# Páginas e formulários
 @app.route("/")
 def index():
-    return render_template("auth_inicio.html", usuario_logado=session.get("username"))
+    return renderizar_inicio()
 
 
-
-def limpar_estados_auth0():
-    # Remove estados pendentes de tentativas anteriores.
-    # Um novo login iniciado nesta sessão invalida os anteriores.
-    for chave in list(session.keys()):
-        if chave.startswith("_state_auth0_"):
-            session.pop(chave, None)
-
-
-@app.route("/login")
-def login():
-    limpar_estados_auth0()
-
-    callback_url = url_for("callback", _external=True)
-
-    print("INICIO LOGIN:", request.host_url, flush=True)
-    print("CALLBACK URL:", callback_url, flush=True)
-
-    resposta = oauth.auth0.authorize_redirect(callback_url)
-
-    print(
-        "ESTADOS CRIADOS:",
-        sum(
-            chave.startswith("_state_auth0_")
-            for chave in session.keys()
-        ),
-        flush=True
+def renderizar_inicio(erro=None):
+    return render_template(
+        "inicio.html",
+        usuario_logado=session.get("username") if session.get("convidado_id") else None,
+        erro=erro,
     )
 
-    return resposta
-
-
-@app.route("/cadastro")
-def cadastro():
-    limpar_estados_auth0()
-
-    callback_url = url_for("callback", _external=True)
-
-    return oauth.auth0.authorize_redirect(
-        callback_url,
-        screen_hint="signup",
-        prompt="login"
-    )
-
-
-@app.route("/callback")
-def callback():
-    print("Host:", request.host)
-    print("Cookie de sessão recebido:",
-      "quiz_numerico_session" in request.cookies)
-    print("Estados Auth0 na sessão:",
-      len([k for k in session.keys()
-           if k.startswith("_state_auth0_")]))
-    try:
-        token = oauth.auth0.authorize_access_token()
-        # userinfo vem de um ID token validado pela biblioteca Authlib.
-        usuario_auth0 = token.get("userinfo") or {}
-        sub = usuario_auth0.get("sub", "")
-        if not sub:
-            raise ValueError("Resposta de autenticação sem identificador do usuário")
-    except Exception as erro:
-        import traceback
-
-        print("\n========== ERRO AUTH0 ==========", flush=True)
-        print("Tipo:", type(erro).__name__, flush=True)
-        print("Mensagem:", str(erro), flush=True)
-        traceback.print_exc()
-        print("===============================\n", flush=True)
-
-        return "Falha na autenticação. Consulte o terminal.", 400
-    # Não persistir access tokens, ID tokens ou senhas no cookie de sessão.
+@app.route("/convidado", methods=["POST"])
+def entrar_como_convidado():
+    validar_csrf()
+    if session.get("convidado_id") is not None:
+        return redirect(url_for("lobby"))
+    apelido = request.form.get("apelido", "")
+    if not apelido_valido(apelido):
+        return renderizar_inicio(REGRA_APELIDO), 400
     session.clear()
-    session["auth0_sub"] = sub
-    session["auth0_email"] = (usuario_auth0.get("email") or "")[:255]
-    session["auth0_email_verified"] = usuario_auth0.get("email_verified") is True
-
-    perfil = buscar_perfil_por_sub(sub)
-    if perfil:
-        session["usuario_id"] = perfil["id"]
-        session["username"] = perfil["username"]
-        return redirect(url_for("lobby"))
-    return redirect(url_for("configurar_usuario"))
-
-
-@app.route("/configurar_usuario", methods=["GET", "POST"])
-def configurar_usuario():
-    if not session.get("auth0_sub"):
-        return redirect(url_for("login"))
-    if session.get("usuario_id"):
-        return redirect(url_for("lobby"))
-
-    if request.method == "POST":
-        validar_csrf()
-        username = request.form.get("username", "").strip()
-        if not re.fullmatch(r"[A-Za-z0-9_]{5,12}", username, flags=re.ASCII):
-            return render_template(
-                "configurar_usuario.html",
-                erro="Use de 5 a 12 caracteres: letras, números ou sublinhado (_).",
-            )
-        email_antigo = buscar_email_usuario_legado(username)
-        if email_antigo and not (
-            session.get("auth0_email_verified")
-            and email_antigo.casefold() == (session.get("auth0_email") or "").casefold()
-        ):
-            return render_template(
-                "configurar_usuario.html",
-                erro="Nome reservado por uma conta antiga. Cadastre-se no Auth0 com o e-mail antigo e verifique-o para recuperá-lo.",
-            )
-        try:
-            criar_perfil(session["auth0_sub"], username, session.get("auth0_email"))
-        except mysql.connector.IntegrityError:
-            # Pode ser usuário duplicado ou um POST repetido após a criação.
-            perfil = buscar_perfil_por_sub(session["auth0_sub"])
-            if perfil:
-                session["usuario_id"] = perfil["id"]
-                session["username"] = perfil["username"]
-                return redirect(url_for("lobby"))
-            return render_template("configurar_usuario.html", erro="Nome de usuário já está em uso.")
-        perfil = buscar_perfil_por_sub(session["auth0_sub"])
-        session["usuario_id"] = perfil["id"]
-        session["username"] = perfil["username"]
-        return redirect(url_for("lobby"))
-    return render_template("configurar_usuario.html")
+    session["convidado_id"] = secrets.token_urlsafe(24)
+    session["username"] = apelido
+    return redirect(url_for("lobby"))
 
 
 @app.route("/logout", methods=["POST"])
 def logout():
     validar_csrf()
     session.clear()
-    params = urlencode({"client_id": AUTH0_CLIENT_ID, "returnTo": APP_BASE_URL + "/"})
-    return redirect(f"https://{AUTH0_DOMAIN}/v2/logout?{params}")
-
-
-@app.route("/trocar_conta", methods=["POST"])
-def trocar_conta():
-    return logout()
-
-
-@app.route("/recuperar")
-def recuperar():
-    # O formulário seguro 'Esqueci minha senha' está na tela Auth0.
-    return redirect(url_for("login"))
-
+    return redirect(url_for("index"))
 
 @app.route("/sobre")
 def sobre():
     return render_template("sobre.html")
 
-
-# =========================
-# ROTAS HTTP DO JOGO
-# =========================
 @app.route("/lobby")
-@exigir_login
+@exigir_jogador
 def lobby():
     return render_template("lobby.html", nome=session["username"])
 
-
 @app.route("/configurar_partida")
-@exigir_login
+@exigir_jogador
 def configurar_partida():
     return render_template("configurar_partida.html", nome=session["username"])
 
-
 @app.route("/criar_sala", methods=["POST"])
-@exigir_login
+@exigir_jogador
 def criar_sala():
     validar_csrf()
     nome = session["username"]
     tema = request.form.get("tema", "aleatorio").strip()
     dificuldade = request.form.get("dificuldade", "aleatorio").strip()
+    if tema not in (*TEMAS, "aleatorio") or dificuldade not in (*NIVEIS, "aleatorio"):
+        abort(400, description="Tema ou dificuldade inválidos.")
 
-    codigo = gerar_codigo_sala()
-    token = gerar_token_jogador()
-    perguntas = buscar_perguntas(tema, dificuldade)
+    try:
+        perguntas = buscar_perguntas(tema, dificuldade)
+    except ErroBanco:
+        app.logger.exception("Erro ao consultar as perguntas no MySQL")
+        return render_template(
+            "configurar_partida.html",
+            erro="Não foi possível buscar as perguntas. Confira se o MySQL está ligado e tente novamente."
+        ), 503
 
-    if len(perguntas) == 0:
+    if len(perguntas) < TOTAL_RODADAS:
         return render_template(
             "configurar_partida.html",
             nome=nome,
-            erro="Não há perguntas cadastradas para esse tema e dificuldade."
+            erro="Não há perguntas suficientes para esse tema e dificuldade."
         )
 
-    salas[codigo] = {
+    token = secrets.token_urlsafe(16)
+    sala = {
         "criador_token": token,
         "tema": tema,
         "dificuldade": dificuldade,
         "jogadores": {
             token: {
                 "nome": nome,
-                "auth0_sub": session["auth0_sub"],
+                "identidade": session.get("convidado_id"),
                 "pontos": 0,
-                "ordem_chegada": 1
             }
         },
         "mensagens": [f"{nome} criou a sala."],
-        "em_jogo": False,
-        "rodada_atual": 0,
-        "fase": "espera",
-        "pergunta_atual": None,
-        "historico_respostas": [],
-        "ultimas_respostas": {},
-        "ordem_turnos": [],
-        "indice_turno": 0,
-        "ultimo_respondente_token": "",
         "banco_perguntas": perguntas,
-        "perguntas_usadas": [],
-        "mostrar_ranking_final": False,
-        "rodadas_desempate_no_bloco": 0,
-        "aviso_rodada": "",
-        "resposta_revelada": None
     }
-    return render_template("sala.html", nome=nome, codigo=codigo, token=token, sala=salas[codigo])
+    reiniciar_espera(sala)
+    with trava_salas:
+        codigo = gerar_codigo_sala()
+        salas[codigo] = sala
+    return redirect(url_for("visualizar_sala", codigo=codigo), code=303)
 
+@app.route("/sala/<codigo>")
+@exigir_jogador
+@sincronizar_salas
+def visualizar_sala(codigo):
+    sala = salas.get(codigo)
+    identidade = session.get("convidado_id")
+    if sala:
+        for token, jogador in sala["jogadores"].items():
+            if jogador["identidade"] == identidade:
+                return render_template("sala.html", nome=jogador["nome"], codigo=codigo, token=token, sala=sala)
+    return render_template("entrar_sala.html", nome=session["username"], erro="Sua vaga nesta sala não está mais disponível."), 404
 
 @app.route("/pagina_entrar_sala")
-@exigir_login
+@exigir_jogador
 def pagina_entrar_sala():
     return render_template("entrar_sala.html", nome=session["username"])
 
-
 @app.route("/entrar_sala", methods=["POST"])
-@exigir_login
+@exigir_jogador
+@sincronizar_salas
 def entrar_sala():
     validar_csrf()
     nome = session["username"]
@@ -708,113 +474,114 @@ def entrar_sala():
         return render_template("entrar_sala.html", nome=nome, erro="Sala não encontrada.")
 
     sala = salas[codigo]
-    for token_existente, dados in sala["jogadores"].items():
-        if dados.get("auth0_sub") == session["auth0_sub"]:
-            return render_template("sala.html", nome=nome, codigo=codigo, token=token_existente, sala=sala)
+    identidade = session.get("convidado_id")
+    for dados in sala["jogadores"].values():
+        if dados["identidade"] == identidade:
+            return redirect(url_for("visualizar_sala", codigo=codigo), code=303)
 
-    if sala["em_jogo"]:
-        return render_template("entrar_sala.html", nome=nome, erro="A partida já começou nesta sala.")
+    if sala["em_jogo"] or sala["mostrar_ranking_final"]:
+        return render_template("entrar_sala.html", nome=nome, erro="Aguarde a sala voltar para a tela de espera.")
 
-    token = gerar_token_jogador()
-    ordem_chegada = max((d["ordem_chegada"] for d in sala["jogadores"].values()), default=0) + 1
+    if any(dados["nome"].casefold() == nome.casefold() for dados in sala["jogadores"].values()):
+        return render_template("entrar_sala.html", nome=nome, erro="Esse nome já está em uso nesta sala.")
+
+    token = secrets.token_urlsafe(16)
     sala["jogadores"][token] = {
         "nome": nome,
-        "auth0_sub": session["auth0_sub"],
+        "identidade": identidade,
         "pontos": 0,
-        "ordem_chegada": ordem_chegada
     }
     sala["mensagens"].append(f"{nome} entrou na sala.")
-    return render_template("sala.html", nome=nome, codigo=codigo, token=token, sala=sala)
+    return redirect(url_for("visualizar_sala", codigo=codigo), code=303)
 
 
-# =========================
-# SOCKET.IO
-# =========================
+# Eventos recebidos do navegador
 @socketio.on("connect")
 def ao_conectar(auth=None):
-    if not session.get("auth0_sub") or not session.get("usuario_id"):
+    if session.get("convidado_id") is None:
         return False
 
 
 @socketio.on("entrar_socket_sala")
+@sincronizar_salas
 def entrar_socket_sala(dados):
+    if not isinstance(dados, dict):
+        return False
     codigo = dados.get("codigo")
     token = dados.get("token")
 
-    if codigo not in salas:
-        return
+    if not isinstance(codigo, str) or not isinstance(token, str) or not jogador_autorizado(codigo, token):
+        return False
 
-    if not jogador_autorizado(codigo, token):
-        return
+    if request.sid in jogadores_por_socket:
+        return jogadores_por_socket[request.sid] == (codigo, token)
 
     join_room(codigo)
-    player_sid_map[token] = request.sid
+    jogadores_por_socket[request.sid] = (codigo, token)
+    reconexoes_pendentes.pop((codigo, token), None)
     emitir_estado_sala(codigo)
+    return True
 
 
 @socketio.on("iniciar_partida")
-def iniciar_partida_socket(dados):
-    codigo = dados.get("codigo")
-    token = dados.get("token")
-
-    if codigo not in salas:
+@sincronizar_salas
+def iniciar_partida_socket():
+    participante = jogadores_por_socket.get(request.sid)
+    if not participante:
         return
+    codigo, token = participante
 
     sala = salas[codigo]
-
-    if not jogador_autorizado(codigo, token):
-        return
 
     if token != sala["criador_token"]:
         emit("erro_jogo", {"mensagem": "Somente a criadora pode iniciar a partida."}, room=request.sid)
         return
 
-    if len(sala["jogadores"]) < 2:
+    if sala["em_jogo"] or sala["mostrar_ranking_final"]:
+        return
+
+    conectados = {token for sala_codigo, token in jogadores_por_socket.values() if sala_codigo == codigo}
+    if len(conectados) < 2:
         emit("erro_jogo", {"mensagem": "É necessário pelo menos 2 jogadores para iniciar."}, room=request.sid)
         return
 
-    for token_jogador in sala["jogadores"]:
-        sala["jogadores"][token_jogador]["pontos"] = 0
+    fila = random.sample(sala["banco_perguntas"], len(sala["banco_perguntas"]))
+    aberturas = {outra["abertura_id"] for outra in salas.values() if outra["em_jogo"]}
+    for indice, pergunta in enumerate(fila):
+        if pergunta["id"] not in aberturas:
+            fila.append(fila.pop(indice))
+            break
+    else:
+        emit("erro_jogo", {"mensagem": "As perguntas iniciais estão em uso. Tente em instantes."})
+        return
 
-    sala["em_jogo"] = True
-    sala["rodada_atual"] = 1
-    sala["fase"] = "normal"
-    sala["pergunta_atual"] = None
-    sala["historico_respostas"] = []
-    sala["ultimas_respostas"] = {}
-    sala["ordem_turnos"] = []
-    sala["indice_turno"] = 0
-    sala["ultimo_respondente_token"] = ""
-    sala["perguntas_usadas"] = []
-    sala["mostrar_ranking_final"] = False
-    sala["rodadas_desempate_no_bloco"] = 0
-    sala["aviso_rodada"] = ""
-    sala["resposta_revelada"] = None
-    sala["mensagens"].append("A partida começou!")
-
+    sala.update(em_jogo=True, rodada_atual=1, fase="normal",
+                fila_perguntas=fila, abertura_id=fila[-1]["id"])
     iniciar_rodada(codigo)
 
 
 @socketio.on("enviar_resposta")
-def enviar_resposta(dados):
-    codigo = dados.get("codigo")
-    token = dados.get("token")
-    resposta_texto = str(dados.get("resposta", "")).strip()
-
-    if codigo not in salas:
+@sincronizar_salas
+def enviar_resposta(dados=None):
+    participante = jogadores_por_socket.get(request.sid)
+    if not participante:
         return
+    codigo, token = participante
+    if not isinstance(dados, dict):
+        return
+    resposta_texto = str(dados.get("resposta", "")).strip()
 
     sala = salas[codigo]
 
-    if not sala["em_jogo"] or not jogador_autorizado(codigo, token):
+    if not sala["em_jogo"]:
         return
 
     if resposta_texto == "":
         emit("erro_jogo", {"mensagem": "Digite uma resposta."}, room=request.sid)
         return
 
-    if not resposta_texto.lstrip("-").isdigit():
-        emit("erro_jogo", {"mensagem": "A resposta deve ser numérica inteira."}, room=request.sid)
+    if not re.fullmatch(r"-?[0-9]{1,15}", resposta_texto):
+        emit("erro_jogo", {"mensagem": "Digite um número inteiro de até 15 algarismos."}, room=request.sid)
         return
 
     turno_token = obter_turno_token(sala)
@@ -823,46 +590,20 @@ def enviar_resposta(dados):
         emit("erro_jogo", {"mensagem": "Ainda não é a sua vez."}, room=request.sid)
         return
 
+    if dados.get("turno_id") != sala.get("turno_id"):
+        return
+    if monotonic() >= sala["prazo_turno"]:
+        tempo_esgotado(codigo)
+        return
+
     resposta = int(resposta_texto)
-    correta = int(sala["pergunta_atual"]["resposta_correta"])
+    correta = sala["pergunta_atual"]["resposta_correta"]
     nome_jogador = sala["jogadores"][token]["nome"]
 
-    sala["ultimo_respondente_token"] = token
     sala["ultimas_respostas"][token] = resposta
 
     if resposta == correta:
-        sala["aviso_rodada"] = f"{nome_jogador} acertou a resposta! {correta}"
-        sala["resposta_revelada"] = correta
-
-        novo_historico = []
-        for token_jogador, dados_jogador in sala["jogadores"].items():
-            if token_jogador in sala["ultimas_respostas"]:
-                ultima_resposta = sala["ultimas_respostas"][token_jogador]
-                pontos = calcular_pontos(ultima_resposta, correta)
-                dados_jogador["pontos"] += pontos
-
-                novo_historico.append({
-                    "nome": dados_jogador["nome"],
-                    "resposta": ultima_resposta,
-                    "pontos_recebidos": pontos,
-                    "frase": "Acertou em cheio!" if ultima_resposta == correta else frase_por_proximidade(ultima_resposta, correta),
-                    "acertou": ultima_resposta == correta
-                })
-            else:
-                novo_historico.append({
-                    "nome": dados_jogador["nome"],
-                    "resposta": None,
-                    "pontos_recebidos": 0,
-                    "frase": "Não respondeu nesta rodada.",
-                    "acertou": False
-                })
-
-        sala["historico_respostas"] = novo_historico
-        emitir_estado_sala(codigo)
-
-        socketio.sleep(3)
-        if codigo in salas:
-            finalizar_ou_continuar(codigo)
+        encerrar_rodada(codigo, acertou=nome_jogador)
         return
 
     sala["historico_respostas"].append({
@@ -874,118 +615,116 @@ def enviar_resposta(dados):
     })
 
     avancar_turno(codigo)
-    emitir_estado_sala(codigo)
 
 
-@socketio.on("tempo_esgotado")
-def tempo_esgotado(dados):
-    codigo = dados.get("codigo")
-    token = dados.get("token")
-
-    if codigo not in salas:
-        return
-
+def tempo_esgotado(codigo):
     sala = salas[codigo]
-
-    if not sala["em_jogo"] or not jogador_autorizado(codigo, token):
-        return
-
-    turno_token = obter_turno_token(sala)
-
-    if token != turno_token:
-        return
-
+    token = obter_turno_token(sala)
     nome_jogador = sala["jogadores"][token]["nome"]
-    sala["ultimo_respondente_token"] = token
     sala["historico_respostas"].append({
         "nome": nome_jogador,
         "resposta": None,
         "pontos_recebidos": 0,
-        "frase": "O tempo acabou!",
+        "frase": "Tempo esgotado.",
+        "tempo_esgotado": True,
         "acertou": False
     })
 
     avancar_turno(codigo)
-    emitir_estado_sala(codigo)
 
 
 @socketio.on("voltar_para_espera")
-def voltar_para_espera(dados):
-    codigo = dados.get("codigo")
-
-    if codigo not in salas:
+@sincronizar_salas
+def voltar_para_espera():
+    participante = jogadores_por_socket.get(request.sid)
+    if not participante:
         return
+    codigo, token = participante
 
     sala = salas[codigo]
-    if not jogador_autorizado(codigo, sala["criador_token"]):
+    if token != sala["criador_token"] or not sala["mostrar_ranking_final"]:
         return
-    sala["em_jogo"] = False
-    sala["rodada_atual"] = 0
-    sala["fase"] = "espera"
-    sala["pergunta_atual"] = None
-    sala["historico_respostas"] = []
-    sala["ultimas_respostas"] = {}
-    sala["ordem_turnos"] = []
-    sala["indice_turno"] = 0
-    sala["ultimo_respondente_token"] = ""
-    sala["mostrar_ranking_final"] = False
-    sala["rodadas_desempate_no_bloco"] = 0
-    sala["aviso_rodada"] = ""
-    sala["resposta_revelada"] = None
+    reiniciar_espera(sala)
     sala["mensagens"].append("Os jogadores voltaram para a sala de espera.")
     emitir_estado_sala(codigo)
 
 
 @socketio.on("sair_da_sala")
-def sair_da_sala_socket(dados):
-    codigo = dados.get("codigo")
-    token = dados.get("token")
-
-    if codigo not in salas:
+@sincronizar_salas
+def sair_da_sala_socket():
+    participante = jogadores_por_socket.get(request.sid)
+    if not participante:
         return
+    codigo, token = participante
+    for sid, inscrito in list(jogadores_por_socket.items()):
+        if inscrito == participante:
+            leave_room(codigo, sid=sid)
+            del jogadores_por_socket[sid]
+    remover_jogador(codigo, token)
 
-    sala = salas[codigo]
 
-    if not jogador_autorizado(codigo, token):
+@socketio.on("disconnect")
+@sincronizar_salas
+def ao_desconectar(motivo=None):
+    participante = jogadores_por_socket.pop(request.sid, None)
+    if participante and participante not in jogadores_por_socket.values():
+        reserva = object()
+        reconexoes_pendentes[participante] = reserva
+        socketio.start_background_task(expirar_reconexao, participante, reserva)
+
+
+def expirar_reconexao(participante, reserva):
+    socketio.sleep(TEMPO_RECONEXAO)
+    with trava_salas:
+        if reconexoes_pendentes.get(participante) is reserva:
+            remover_jogador(*participante)
+
+
+def remover_jogador(codigo, token):
+    reconexoes_pendentes.pop((codigo, token), None)
+    sala = salas.get(codigo)
+    if sala is None:
         return
-
-    nome = sala["jogadores"][token]["nome"]
-
-    leave_room(codigo)
-    player_sid_map.pop(token, None)
-    del sala["jogadores"][token]
+    jogador = sala["jogadores"].pop(token, None)
+    if jogador is None:
+        return
+    nome = jogador["nome"]
+    sala["ultimas_respostas"].pop(token, None)
 
     if len(sala["jogadores"]) == 0:
         del salas[codigo]
         return
 
-    if sala["em_jogo"]:
-        sala["mensagens"].append(f"{nome} saiu da partida.")
-    else:
+    if not sala["em_jogo"]:
         sala["mensagens"].append(f"{nome} saiu da sala.")
 
     if sala["criador_token"] == token:
-        novo_criador = list(sala["jogadores"].keys())[0]
+        novo_criador = next(iter(sala["jogadores"]))
         sala["criador_token"] = novo_criador
         sala["mensagens"].append(f"{sala['jogadores'][novo_criador]['nome']} agora é a pessoa criadora da sala.")
 
-    if sala["em_jogo"] and sala["ordem_turnos"]:
-        if token in sala["ordem_turnos"]:
-            indice_removido = sala["ordem_turnos"].index(token)
-            sala["ordem_turnos"].remove(token)
+    if sala["em_jogo"] and len(sala["jogadores"]) < 2:
+        aviso = f"{nome} saiu da partida. Voltamos à sala de espera."
+        reiniciar_espera(sala)
+        emitir_estado_sala(codigo)
+        socketio.emit("aviso_saida", {"mensagem": aviso}, to=codigo)
+        return
 
-            if len(sala["ordem_turnos"]) == 0:
-                sala["em_jogo"] = False
-                sala["mostrar_ranking_final"] = True
-            else:
-                if indice_removido <= sala["indice_turno"] and sala["indice_turno"] > 0:
-                    sala["indice_turno"] -= 1
+    if sala["em_jogo"]:
+        socketio.emit("aviso_saida", {"mensagem": f"{nome} saiu da partida."}, to=codigo)
 
-                if sala["indice_turno"] >= len(sala["ordem_turnos"]):
-                    sala["indice_turno"] = 0
+    if sala["em_jogo"] and token in sala["ordem_turnos"]:
+        era_a_vez = obter_turno_token(sala) == token
+        indice_removido = sala["ordem_turnos"].index(token)
+        sala["ordem_turnos"].remove(token)
+        if indice_removido < sala["indice_turno"]:
+            sala["indice_turno"] -= 1
+        if sala.get("resposta_revelada") is None:
+            continuar_turnos(codigo, novo_turno=era_a_vez)
+            return
 
     emitir_estado_sala(codigo)
 
-
 if __name__ == "__main__":
-    socketio.run(app, debug=os.environ.get("FLASK_DEBUG", "0") == "1")
+    socketio.run(app, host=os.environ.get("QUIZ_HOST") or ("0.0.0.0" if os.environ.get("PORT") else "127.0.0.1"),
+                 port=int(os.environ.get("PORT", "5000")), allow_unsafe_werkzeug=True)

@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Quiz Numérico</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+    <div class="tela">
+        {% include '_marca.html' %}
+        <div class="info-float">
+            <a href="{{ url_for('sobre') }}" class="info-botao" title="Sobre o jogo">!</a>
+        </div>
+
+        <div class="card">
+            <h1 class="titulo-secundario">Escolha uma opção</h1>
+            <br>
+            {% if erro %}<p class="mensagem erro">{{ erro }}</p>{% endif %}
+
+            {% if usuario_logado %}
+                <p class="subtitulo">Você está jogando como <strong>{{ usuario_logado }}</strong> (convidado).</p>
+
+                <div class="grupo-botoes">
+                    <a href="{{ url_for('lobby') }}" class="botao-link">Continuar</a>
+                    <form action="{{ url_for('logout') }}" method="POST">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                        <button type="submit" class="botao">Sair</button>
+                    </form>
+                </div>
+            {% else %}
+                <form action="{{ url_for('entrar_como_convidado') }}" method="POST" class="form-vertical">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <label for="apelido">Seu apelido</label>
+                    <input type="text" id="apelido" name="apelido" class="input"
+                           minlength="{{ apelido_minimo }}" maxlength="{{ apelido_maximo }}" pattern="{{ padrao_apelido }}"
+                           aria-describedby="regra-apelido" required>
+                    <p id="regra-apelido" class="texto-aviso">{{ regra_apelido }}</p>
+                    <button type="submit" class="botao">Jogar como convidado</button>
+                </form>
+            {% endif %}
+        </div>
+    </div>
+</body>
+</html>
