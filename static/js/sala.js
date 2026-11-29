@@ -1,311 +1,183 @@
 const socket = io();
+const codigo = JSON.parse(document.body.dataset.codigo);
+const token = JSON.parse(document.body.dataset.token);
 
-const jogadorNome = JSON.parse(document.body.dataset.nome);
-const salaCodigo = JSON.parse(document.body.dataset.codigo);
-const jogadorToken = JSON.parse(document.body.dataset.token);
+let turnoAtual;
+let cronometro;
+let timerErro;
+let timerSaida;
 
-const listaJogadoras = document.getElementById("lista-jogadoras");
-const listaPontuacao = document.getElementById("lista-pontuacao");
-const criadorSala = document.getElementById("criador-sala");
-const codigoSalaMenu = document.getElementById("codigo-sala-menu");
-const chatSala = document.getElementById("chat-sala");
-const historicoRespostas = document.getElementById("historico-respostas");
-const telaEspera = document.getElementById("tela-espera");
-const telaJogo = document.getElementById("tela-jogo");
-const textoPergunta = document.getElementById("texto-pergunta");
-const textoRodada = document.getElementById("texto-rodada");
-const textoTurno = document.getElementById("texto-turno");
-const campoResposta = document.getElementById("campo-resposta");
-const botaoResponder = document.getElementById("botao-responder");
-const botaoIniciar = document.getElementById("botao-iniciar");
-const botaoSair = document.getElementById("botao-sair");
-const mensagemErro = document.getElementById("mensagem-erro");
-const avisoRodada = document.getElementById("aviso-rodada");
-const rankingFinal = document.getElementById("ranking-final");
-const listaRanking = document.getElementById("lista-ranking");
-const botaoVoltarEspera = document.getElementById("botao-voltar-espera");
-const botaoMenu = document.getElementById("botao-menu");
-const dropdownMenu = document.getElementById("dropdown-menu");
-const barraTempo = document.getElementById("barra-tempo");
-
-let timerIntervalo = null;
-let turnoAtualControlado = "";
-let timerTimeout = null;
-
-function mostrarErro(texto) {
-    mensagemErro.textContent = texto;
-    mensagemErro.style.display = "block";
-
-    setTimeout(function () {
-        mensagemErro.style.display = "none";
-    }, 2500);
+function elemento(id) {
+    return document.getElementById(id);
 }
 
-function ordenarPorChegada(jogadores) {
-    return jogadores.slice().sort(function (a, b) {
-        return a.ordem_chegada - b.ordem_chegada;
-    });
+function mostrar(id, visivel, display = "block") {
+    elemento(id).style.display = visivel ? display : "none";
 }
 
-function atualizarListaJogadoras(jogadores) {
-    listaJogadoras.innerHTML = "";
-    const lista = ordenarPorChegada(jogadores);
+function adicionar(lista, tag, texto, classe = "") {
+    const item = document.createElement(tag);
+    item.textContent = texto;
+    item.className = classe;
+    lista.appendChild(item);
+    return item;
+}
 
-    for (let i = 0; i < lista.length; i++) {
-        const li = document.createElement("li");
-        li.textContent = lista[i].nome;
-        listaJogadoras.appendChild(li);
+function desenharBarra(dados) {
+    clearInterval(cronometro);
+    turnoAtual = dados?.turno_id;
+
+    const barra = elemento("barra-tempo");
+    barra.style.transition = "none";
+    barra.style.width = "100%";
+    barra.classList.remove("acabando");
+    if (!turnoAtual) return;
+
+    const duracao = dados.tempo_por_turno * 1000;
+    const prazo = performance.now() + dados.tempo_restante_ms;
+    function atualizar() {
+        const restante = Math.max(0, prazo - performance.now());
+        barra.style.width = (100 * restante / duracao) + "%";
+        barra.classList.toggle("acabando", restante <= 3000);
+        if (restante === 0) clearInterval(cronometro);
+    }
+
+    cronometro = setInterval(atualizar, 100);
+    atualizar();
+}
+
+function mostrarEspera(dados, souCriador) {
+    const jogadores = elemento("lista-jogadoras");
+    jogadores.replaceChildren();
+    for (const jogador of dados.jogadores) adicionar(jogadores, "li", jogador.nome);
+
+    const movimentacao = elemento("chat-sala");
+    movimentacao.replaceChildren();
+    for (const mensagem of dados.mensagens) adicionar(movimentacao, "p", mensagem);
+    movimentacao.scrollTop = movimentacao.scrollHeight;
+
+    mostrar("botao-iniciar", souCriador && dados.jogadores.length >= 2 && !dados.mostrar_ranking_final, "inline-block");
+    mostrar("ranking-final", dados.mostrar_ranking_final);
+    mostrar("botao-voltar-espera", souCriador, "inline-block");
+
+    const ranking = elemento("lista-ranking");
+    ranking.replaceChildren();
+    for (const jogador of dados.ranking) {
+        adicionar(ranking, "li", jogador.nome + " - " + jogador.pontos + " pts");
     }
 }
 
-function atualizarPontuacao(jogadores, turnoToken) {
-    listaPontuacao.innerHTML = "";
-    const lista = ordenarPorChegada(jogadores);
+function mostrarPartida(dados) {
+    const rodada = dados.fase === "desempate"
+        ? "Prorrogação · Rodada " + (dados.rodada_atual - dados.total_rodadas)
+        : "Rodada " + dados.rodada_atual + " de " + dados.total_rodadas;
+    elemento("texto-rodada").textContent = rodada + " · Tentativa "
+        + dados.tentativa_atual + " de " + dados.tentativas_por_pergunta;
 
-    for (let i = 0; i < lista.length; i++) {
-        const li = document.createElement("li");
-        li.className = "item-placar";
+    const minhaVez = token === dados.turno_token;
+    const textoTurno = elemento("texto-turno");
+    if (minhaVez) textoTurno.textContent = "Sua vez";
+    else if (dados.turno_nome) textoTurno.textContent = "Vez de: " + dados.turno_nome;
+    else textoTurno.textContent = "Rodada encerrada";
 
-        if (lista[i].token === turnoToken) {
-            li.classList.add("ativo");
+    const placar = elemento("lista-pontuacao");
+    placar.replaceChildren();
+    for (const jogador of dados.jogadores) {
+        const item = adicionar(placar, "li", "", "item-placar");
+        if (jogador.token === dados.turno_token) {
+            item.classList.add("ativo");
+            item.setAttribute("aria-current", "true");
         }
-
-        li.textContent = lista[i].nome + " - " + lista[i].pontos + " pts";
-        listaPontuacao.appendChild(li);
-    }
-}
-
-function atualizarMensagens(container, mensagens) {
-    container.innerHTML = "";
-
-    for (let i = 0; i < mensagens.length; i++) {
-        const p = document.createElement("p");
-        p.textContent = mensagens[i];
-        container.appendChild(p);
+        adicionar(item, "span", jogador.nome, "placar-nome");
+        adicionar(item, "span", jogador.pontos + " pts", "placar-pontos");
     }
 
-    container.scrollTop = container.scrollHeight;
-}
-
-function atualizarHistoricoRespostas(respostas) {
-    historicoRespostas.innerHTML = "";
-
-    for (let i = 0; i < respostas.length; i++) {
-        const p = document.createElement("p");
-        p.className = respostas[i].acertou ? "resposta-certa" : "resposta-errada";
-
-        let textoResposta = respostas[i].resposta === null || respostas[i].resposta === undefined
-            ? "sem resposta"
-            : respostas[i].resposta;
-
-        if (respostas[i].pontos_recebidos > 0) {
-            p.textContent = respostas[i].nome + " respondeu " + textoResposta + " | +" + respostas[i].pontos_recebidos + " pts | " + respostas[i].frase;
+    const historico = elemento("historico-respostas");
+    historico.replaceChildren();
+    for (const resposta of dados.historico_respostas) {
+        if (resposta.resposta == null) {
+            adicionar(historico, "p", resposta.nome + " — " + resposta.frase, "resposta-sem-resposta");
         } else {
-            p.textContent = respostas[i].nome + " respondeu " + textoResposta + " | " + respostas[i].frase;
+            const pontos = resposta.pontos_recebidos ? " · +" + resposta.pontos_recebidos + " pts" : "";
+            const texto = resposta.nome + " respondeu " + resposta.resposta + pontos + " · " + resposta.frase;
+            adicionar(historico, "p", texto, resposta.acertou ? "resposta-certa" : "resposta-errada");
         }
-
-        historicoRespostas.appendChild(p);
     }
-
-    historicoRespostas.scrollTop = historicoRespostas.scrollHeight;
-}
-
-function atualizarRanking(ranking) {
-    listaRanking.innerHTML = "";
-
-    for (let i = 0; i < ranking.length; i++) {
-        const li = document.createElement("li");
-        li.textContent = ranking[i].nome + " - " + ranking[i].pontos + " pts";
-        listaRanking.appendChild(li);
-    }
-}
-
-function pararTimer() {
-    if (timerIntervalo !== null) {
-        clearInterval(timerIntervalo);
-        timerIntervalo = null;
-    }
-
-    if (timerTimeout !== null) {
-        clearTimeout(timerTimeout);
-        timerTimeout = null;
-    }
-
-    barraTempo.style.transition = "none";
-    barraTempo.style.width = "100%";
-    barraTempo.classList.remove("acabando");
-}
-
-function iniciarTimer(dados) {
-    const chaveTurno = dados.turno_token + "-" + dados.rodada_atual + "-" + dados.historico_respostas.length;
-
-    if (!dados.em_jogo || !dados.turno_token) {
-        turnoAtualControlado = "";
-        pararTimer();
-        return;
-    }
-
-    if (turnoAtualControlado === chaveTurno) {
-        return;
-    }
-
-    pararTimer();
-    turnoAtualControlado = chaveTurno;
-
-    const souDaVez = jogadorToken === dados.turno_token;
-    const tempo = Number(dados.tempo_por_turno || 15);
-
-    barraTempo.style.transition = "none";
-    barraTempo.style.width = "100%";
-    barraTempo.classList.remove("acabando");
-
-    requestAnimationFrame(function () {
-        requestAnimationFrame(function () {
-            barraTempo.style.transition = "width " + tempo + "s linear";
-            barraTempo.style.width = "0%";
-        });
-    });
-
-    timerTimeout = setTimeout(function () {
-        barraTempo.classList.add("acabando");
-
-        if (souDaVez) {
-            socket.emit("tempo_esgotado", {
-                codigo: salaCodigo,
-                token: jogadorToken
-            });
-        }
-    }, tempo * 1000);
-}
-
-function atualizarTela(dados) {
-    criadorSala.textContent = dados.criador_nome;
-    codigoSalaMenu.textContent = dados.codigo;
-
-    const souCriador = jogadorToken === dados.criador_token;
-
-    if (dados.aviso_rodada) {
-        avisoRodada.textContent = dados.aviso_rodada;
-        avisoRodada.style.display = "block";
-    } else {
-        avisoRodada.style.display = "none";
-    }
-
-    if (!dados.em_jogo) {
-        pararTimer();
-
-        telaEspera.style.display = "block";
-        telaJogo.style.display = "none";
-
-        textoPergunta.textContent = "Aguardando início da partida";
-        textoRodada.textContent = "";
-
-        campoResposta.value = "";
-        campoResposta.disabled = true;
-        botaoResponder.disabled = true;
-
-        atualizarListaJogadoras(dados.jogadores);
-        atualizarMensagens(chatSala, dados.mensagens);
-        historicoRespostas.innerHTML = "";
-        listaPontuacao.innerHTML = "";
-
-        if (dados.mostrar_ranking_final) {
-            rankingFinal.style.display = "block";
-            atualizarRanking(dados.ranking);
-            botaoVoltarEspera.style.display = souCriador ? "inline-block" : "none";
-            botaoIniciar.style.display = "none";
-        } else {
-            rankingFinal.style.display = "none";
-            botaoIniciar.style.display = souCriador && dados.jogadores.length >= 2 ? "inline-block" : "none";
-        }
-
-        return;
-    }
-
-    telaEspera.style.display = "none";
-    telaJogo.style.display = "block";
-    rankingFinal.style.display = "none";
-    botaoIniciar.style.display = "none";
-
-    textoPergunta.textContent = dados.pergunta_atual;
-    textoRodada.textContent = "Rodada " + dados.rodada_atual + " de " + dados.total_rodadas;
-    textoTurno.textContent = "Vez de: " + dados.turno_nome;
-
-    atualizarPontuacao(dados.jogadores, dados.turno_token);
-    atualizarHistoricoRespostas(dados.historico_respostas);
-
-    const minhaVez = jogadorToken === dados.turno_token;
-    campoResposta.disabled = !minhaVez;
-    botaoResponder.disabled = !minhaVez;
-
-    if (minhaVez) {
-        campoResposta.focus();
-    } else {
-        campoResposta.value = "";
-    }
-
-    iniciarTimer(dados);
+    historico.scrollTop = historico.scrollHeight;
 }
 
 socket.on("connect", function () {
-    socket.emit("entrar_socket_sala", {
-        codigo: salaCodigo,
-        token: jogadorToken
+    socket.emit("entrar_socket_sala", { codigo, token }, function (aceito) {
+        if (!aceito) window.location.reload();
     });
+});
+
+socket.on("disconnect", function () {
+    desenharBarra();
+    elemento("campo-resposta").disabled = true;
+    elemento("botao-responder").disabled = true;
 });
 
 socket.on("estado_sala", function (dados) {
-    atualizarTela(dados);
-});
+    elemento("criador-sala").textContent = dados.criador_nome;
+    elemento("aviso-rodada").textContent = dados.aviso_rodada;
+    mostrar("aviso-rodada", dados.aviso_rodada);
+    mostrar("tela-espera", !dados.em_jogo);
+    mostrar("tela-jogo", dados.em_jogo);
+    elemento("texto-pergunta").textContent = dados.em_jogo ? dados.pergunta_atual : "Aguardando início da partida";
 
-socket.on("erro_jogo", function (dados) {
-    mostrarErro(dados.mensagem);
-});
+    const campo = elemento("campo-resposta");
+    const minhaVez = dados.em_jogo && token === dados.turno_token;
+    campo.disabled = !minhaVez;
+    elemento("botao-responder").disabled = !minhaVez;
+    if (minhaVez && turnoAtual !== dados.turno_id) campo.focus();
+    if (!minhaVez) campo.value = "";
+    desenharBarra(dados);
 
-botaoResponder.addEventListener("click", function () {
-    const resposta = campoResposta.value.trim();
-
-    socket.emit("enviar_resposta", {
-        codigo: salaCodigo,
-        token: jogadorToken,
-        resposta: resposta
-    });
-
-    campoResposta.value = "";
-});
-
-campoResposta.addEventListener("keydown", function (evento) {
-    if (evento.key === "Enter" && !botaoResponder.disabled) {
-        botaoResponder.click();
+    if (dados.em_jogo) {
+        mostrar("ranking-final", false);
+        mostrarPartida(dados);
+    } else {
+        elemento("texto-rodada").textContent = "";
+        mostrarEspera(dados, token === dados.criador_token);
     }
 });
 
-botaoIniciar.addEventListener("click", function () {
-    socket.emit("iniciar_partida", {
-        codigo: salaCodigo,
-        token: jogadorToken
-    });
+socket.on("erro_jogo", function ({ mensagem }) {
+    clearTimeout(timerErro);
+    elemento("mensagem-erro").textContent = mensagem;
+    mostrar("mensagem-erro", true);
+    timerErro = setTimeout(() => mostrar("mensagem-erro", false), 2500);
 });
 
-botaoSair.addEventListener("click", function () {
-    const confirmar = confirm("Deseja realmente sair da sala?");
-
-    if (confirmar) {
-        socket.emit("sair_da_sala", {
-            codigo: salaCodigo,
-            token: jogadorToken
-        });
-
-        window.location.href = "/lobby";
-    }
+socket.on("aviso_saida", function ({ mensagem }) {
+    clearTimeout(timerSaida);
+    const aviso = elemento("aviso-saida");
+    aviso.textContent = mensagem;
+    aviso.hidden = false;
+    timerSaida = setTimeout(() => { aviso.hidden = true; }, 5000);
 });
 
-botaoVoltarEspera.addEventListener("click", function () {
-    socket.emit("voltar_para_espera", {
-        codigo: salaCodigo
-    });
-});
+elemento("botao-responder").onclick = function () {
+    const campo = elemento("campo-resposta");
+    socket.emit("enviar_resposta", { resposta: campo.value.trim(), turno_id: turnoAtual });
+    campo.value = "";
+};
 
-botaoMenu.addEventListener("click", function () {
-    dropdownMenu.style.display = dropdownMenu.style.display === "none" ? "block" : "none";
-});
+elemento("campo-resposta").onkeydown = function (evento) {
+    if (evento.key === "Enter") elemento("botao-responder").click();
+};
+
+elemento("botao-iniciar").onclick = () => socket.emit("iniciar_partida");
+elemento("botao-voltar-espera").onclick = () => socket.emit("voltar_para_espera");
+
+elemento("botao-sair").onclick = function () {
+    if (!confirm("Deseja realmente sair da sala?")) return;
+    elemento("botao-sair").disabled = true;
+    socket.timeout(1500).emit("sair_da_sala", () => { window.location.href = "/lobby"; });
+};
+
+elemento("botao-menu").onclick = function () {
+    const menu = elemento("dropdown-menu");
+    mostrar("dropdown-menu", menu.style.display === "none");
+};

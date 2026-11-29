@@ -9,13 +9,14 @@
     <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
 </head>
 
-<body data-nome='{{ nome|tojson }}' data-codigo='{{ codigo|tojson }}' data-token='{{ token|tojson }}'>
+<body data-codigo='{{ codigo|tojson }}' data-token='{{ token|tojson }}'>
 
     <div class="tela">
+        {% include '_marca.html' %}
         <div class="janela sala-card janela-azul">
 
             <div class="barra-janela">
-                <span>SALA {{ codigo }}</span>
+                <span class="codigo-sala-principal">SALA {{ codigo }}</span>
             </div>
 
             <div class="conteudo-janela">
@@ -31,6 +32,10 @@
                         <div id="dropdown-menu" class="menu-dropdown" style="display:none;">
                             <p><strong>Criador(a):</strong> <span id="criador-sala">{{ sala.jogadores[sala.criador_token].nome }}</span></p>
                             <p><strong>Código:</strong> <span id="codigo-sala-menu">{{ codigo }}</span></p>
+                            {% set temas = {'Historia': 'História', 'aleatorio': 'Temas misturados'} %}
+                            {% set niveis = {'facil': 'Fácil', 'media': 'Médio', 'dificil': 'Difícil', 'aleatorio': 'Níveis misturados'} %}
+                            <p><strong>Tema:</strong> {{ temas.get(sala.tema, sala.tema) }}</p>
+                            <p><strong>Dificuldade:</strong> {{ niveis.get(sala.dificuldade, sala.dificuldade) }}</p>
                             <button type="button" id="botao-sair" class="botao secundario">Sair da sala</button>
                         </div>
                     </div>
@@ -38,6 +43,9 @@
 
                 <p id="mensagem-erro" class="mensagem erro" style="display:none;"></p>
                 <p id="aviso-rodada" class="aviso-rodada" style="display:none;"></p>
+                <div role="status">
+                    <p id="aviso-saida" class="aviso-rodada" hidden></p>
+                </div>
 
                 <section id="tela-espera">
                     <div class="grid-espera">

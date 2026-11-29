@@ -8,6 +8,7 @@
 </head>
 <body>
     <div class="tela">
+        {% include '_marca.html' %}
         <div class="card">
             <p class="texto-topo">NOVA PARTIDA</p>
             <h1 class="titulo-secundario">Configuração</h1>
@@ -21,20 +22,19 @@
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <label for="tema">Tema</label>
                 <select name="tema" id="tema" class="select-jogo">
-                    <option value="Filosofia">Filosofia</option>
                     <option value="Geografia">Geografia</option>
                     <option value="Biologia">Biologia</option>
                     <option value="Esporte">Esporte</option>
                     <option value="Historia">História</option>
-                    <option value="aleatorio">Aleatório</option>
+                    <option value="aleatorio">Temas misturados</option>
                 </select>
 
                 <label for="dificuldade">Dificuldade</label>
                 <select name="dificuldade" id="dificuldade" class="select-jogo">
                     <option value="facil">Fácil</option>
-                    <option value="media">Média</option>
+                    <option value="media">Médio</option>
                     <option value="dificil">Difícil</option>
-                    <option value="aleatorio">Aleatório</option>
+                    <option value="aleatorio">Níveis misturados</option>
                 </select>
 
                 <button type="submit" class="botao">Criar sala</button>

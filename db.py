@@ -1,37 +1,37 @@
 import os
 import mysql.connector
 
+TEMAS = ("Geografia", "Biologia", "Esporte", "Historia")
+NIVEIS = ("facil", "media", "dificil")
+
 def conectar_banco():
     return mysql.connector.connect(
         host=os.environ.get("DB_HOST", "localhost"),
         user=os.environ.get("DB_USER", "root"),
         password=os.environ.get("DB_PASSWORD", ""),
-        database=os.environ.get("DB_NAME", "quiz_guias")
+        database=os.environ.get("DB_NAME", "quiz_guias"),
+        port=int(os.environ.get("DB_PORT") or 3306),
+        connection_timeout=5
     )
 
-def buscar_perguntas(tema=None, dificuldade=None):
-    conexao = conectar_banco()
-    cursor = conexao.cursor(dictionary=True)
-
+def buscar_perguntas(tema, dificuldade):
     sql = """
         SELECT id, tema, dificuldade, pergunta, resposta_correta
         FROM perguntas
-        WHERE 1=1
+        WHERE tema IN (%s, %s, %s, %s)
+          AND dificuldade IN (%s, %s, %s)
     """
-    valores = []
+    valores = [*TEMAS, *NIVEIS]
 
-    if tema and tema.lower() != "aleatorio":
+    if tema != "aleatorio":
         sql += " AND tema = %s"
         valores.append(tema)
 
-    if dificuldade and dificuldade.lower() != "aleatorio":
+    if dificuldade != "aleatorio":
         sql += " AND dificuldade = %s"
         valores.append(dificuldade)
 
-    cursor.execute(sql, valores)
-    perguntas = cursor.fetchall()
-
-    cursor.close()
-    conexao.close()
-
-    return perguntas
+    with conectar_banco() as conexao:
+        with conexao.cursor(dictionary=True) as cursor:
+            cursor.execute(sql, valores)
+            return cursor.fetchall()
